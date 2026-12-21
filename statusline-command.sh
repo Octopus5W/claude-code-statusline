@@ -2,9 +2,63 @@
 # Claude Code status line, two rows, truecolor
 #
 #  Row 1  ▌ repo  ⎇ branch  ·  ◆ model ◔ effort  ·  +added −removed vs main  ·  $cost
-#  Row 2  ctx ███░░┃░ 12%  │  session 53k ↑45k ↓8k  │  today 1.2M  │  5h ██░░ 8%  7d █░░░ 2%
+#  Row 2  ctx ███░░░ 12%  │  ctx 53k ↑45k ↓8k  │  today 1.2M  │  5h ██░░ 8%  7d █░░░ 2%
+#
+# The diff segment shows only when main or origin/main exists. "today" is dimmed while its cache is older than 5 minutes.
+
+# Decimal point and number formats stay C whatever the user's locale (printf "%.0f" fails on "8.5" under fr_FR)
+export LC_ALL=C
+
+# ── Today's tokens, all sessions: the scan runs detached ───────────────────────
+# Claude Code cancels a status line run when a new update arrives, so the scan is its own process,
+# started by the script with --scan-today, and only one runs at a time across sessions (a mkdir lock)
+CACHE="${TMPDIR:-/tmp}/claude-statusline-alltokens.cache"
+LOCK="$CACHE.lock"
+scan_today() {
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    # A scan killed before it could remove its lock leaves it behind: one older than 10 minutes is taken over
+    [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ] || exit 0
+    rm -rf "$LOCK" && mkdir "$LOCK" 2>/dev/null || exit 0
+  fi
+  trap 'rm -f "$CACHE.tmp.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
+  local start
+  start=$(date -v0H -v0M -v0S +%s 2>/dev/null || date -d 'today 00:00' +%s)
+  find "$HOME/.claude/projects" -name '*.jsonl' -mtime -1 -print0 2>/dev/null \
+    | xargs -0 cat 2>/dev/null \
+    | jq -rn --argjson start "$start" '
+        [inputs | select(.type == "assistant" and .message.usage != null
+                         and ((.timestamp // "1970-01-01T00:00:00Z" | sub("\\.[0-9]+"; "") | fromdateiso8601) >= $start))
+         | {id: (.message.id // .uuid), u: .message.usage}]
+        | unique_by(.id)
+        | map((.u.input_tokens // 0) + (.u.output_tokens // 0)
+              + (.u.cache_creation_input_tokens // 0))
+        | add // 0' > "$CACHE.tmp.$$" 2>/dev/null \
+    && mv "$CACHE.tmp.$$" "$CACHE"
+}
+if [ "${1:-}" = "--scan-today" ]; then
+  scan_today
+  exit 0
+fi
+
+# Runs a command in a session of its own, so cancelling this script does not stop it
+detach() {
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$@" </dev/null >/dev/null 2>&1 &
+  elif command -v perl >/dev/null 2>&1; then
+    nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 1' "$@" </dev/null >/dev/null 2>&1 &
+  else
+    nohup "$@" </dev/null >/dev/null 2>&1 &
+  fi
+  disown 2>/dev/null
+}
 
 input=$(cat)
+
+# Without jq nothing can be read: one plain line, no error
+if ! command -v jq >/dev/null 2>&1; then
+  printf 'claude (status line needs jq)\n'
+  exit 0
+fi
 
 ESC=$'\033'
 RST="${ESC}[0m"
@@ -25,7 +79,7 @@ C_TODAY=$(fg 183 148 244)
 C_OK=$(fg 72 207 130)
 C_WARN=$(fg 246 173 85)
 C_BAD=$(fg 245 101 101)
-C_MARK=$(fg 246 173 85)    # auto-compact tick
+DIM="${ESC}[2m"
 C_OPUS=$(fg 237 137 54)    # model family accents
 C_SONNET=$(fg 79 209 197)
 C_HAIKU=$(fg 154 230 180)
@@ -70,16 +124,14 @@ level_color() {
   fi
 }
 
-# bar <pct> <width> [marker-cell]: solid blocks in level color over a dim track,
-# with an optional tick drawn after <marker-cell> cells
+# bar <pct> <width>: solid blocks in level color over a dim track
 bar() {
-  local pct=$1 width=$2 mark=${3:-0} filled i out=""
+  local pct=$1 width=$2 filled i out=""
   [ "$pct" -gt 100 ] && pct=100
   filled=$(( (pct * width + 50) / 100 ))
   [ "$pct" -gt 0 ] && [ "$filled" -eq 0 ] && filled=1
   out="$(level_color "$pct")"
   for ((i = 0; i < width; i++)); do
-    [ "$mark" -gt 0 ] && [ "$i" -eq "$mark" ] && out+="${C_MARK}┃"
     if [ "$i" -lt "$filled" ]; then out+="$(level_color "$pct")█"; else out+="${C_TRACK}░"; fi
   done
   printf '%s%s' "$out" "$RST"
@@ -110,13 +162,17 @@ usage_segment() {
 branch=""
 added=0
 deleted=0
+base=""
 if git --no-optional-locks -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
   branch=$(git --no-optional-locks -C "$cwd" branch --show-current 2>/dev/null)
   [ -z "$branch" ] && branch=$(git --no-optional-locks -C "$cwd" rev-parse --short HEAD 2>/dev/null)
 
-  base_ref=main
-  git --no-optional-locks -C "$cwd" rev-parse --verify -q origin/main >/dev/null && base_ref=origin/main
-  base=$(git --no-optional-locks -C "$cwd" merge-base HEAD "$base_ref" 2>/dev/null)
+  # origin/main first, else main; with neither there is no base and no diff segment
+  base_ref=""
+  if git --no-optional-locks -C "$cwd" rev-parse --verify -q origin/main >/dev/null; then base_ref=origin/main
+  elif git --no-optional-locks -C "$cwd" rev-parse --verify -q main >/dev/null; then base_ref=main
+  fi
+  [ -n "$base_ref" ] && base=$(git --no-optional-locks -C "$cwd" merge-base HEAD "$base_ref" 2>/dev/null)
   if [ -n "$base" ]; then
     read -r added deleted < <(
       git --no-optional-locks -C "$cwd" diff --numstat "$base" 2>/dev/null \
@@ -125,27 +181,14 @@ if git --no-optional-locks -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
   fi
 fi
 
-# ── Tokens used today on this machine, all sessions (cached, background) ─────
-CACHE="${TMPDIR:-/tmp}/claude-statusline-alltokens.cache"
-refresh_all_tokens() {
-  (
-    find "$HOME/.claude/projects" -name '*.jsonl' -mtime -1 -print0 2>/dev/null \
-      | xargs -0 cat 2>/dev/null \
-      | jq -rn --argjson start "$(date -v0H -v0M -v0S +%s 2>/dev/null || date -d 'today 00:00' +%s)" '
-          [inputs | select(.type == "assistant" and .message.usage != null
-                           and ((.timestamp // "1970-01-01T00:00:00Z" | sub("\\.[0-9]+"; "") | fromdateiso8601) >= $start))
-           | {id: (.message.id // .uuid), u: .message.usage}]
-          | unique_by(.id)
-          | map((.u.input_tokens // 0) + (.u.output_tokens // 0)
-                + (.u.cache_creation_input_tokens // 0))
-          | add // 0' > "$CACHE.tmp" 2>/dev/null \
-      && mv "$CACHE.tmp" "$CACHE"
-  ) >/dev/null 2>&1 &
-}
+# ── Tokens used today on this machine, all sessions (cached, scanned detached) ─
 if [ ! -f "$CACHE" ] || [ -n "$(find "$CACHE" -mmin +1 2>/dev/null)" ]; then
-  refresh_all_tokens
+  [ -d "$LOCK" ] || detach bash "$0" --scan-today
 fi
 all_tokens=$(cat "$CACHE" 2>/dev/null || echo 0)
+# Older than 5 minutes (or none yet): the number is dimmed, since scans have not kept up
+C_TODAY_NOW="${BOLD}${C_TODAY}"
+if [ ! -f "$CACHE" ] || [ -n "$(find "$CACHE" -mmin +5 2>/dev/null)" ]; then C_TODAY_NOW="${DIM}${C_TODAY}"; fi
 
 cost=$(awk -v c="$cost_raw" 'BEGIN { printf (c < 1 ? "$%.3f" : "$%.2f"), c }')
 
@@ -159,17 +202,16 @@ if [ -n "$effort" ]; then
 elif [ "$thinking" = "true" ]; then
   printf ' %s◔%s %sthinking%s' "$C_LABEL" "$RST" "$C_TEXT" "$RST"
 fi
-printf '%s%s+%d%s %s−%d%s' "$DOT" "$C_ADD" "$added" "$RST" "$C_DEL" "$deleted" "$RST"
+[ -n "$base" ] && printf '%s%s+%d%s %s−%d%s' "$DOT" "$C_ADD" "$added" "$RST" "$C_DEL" "$deleted" "$RST"
 printf '%s%s%s%s' "$DOT" "$C_COST" "$cost" "$RST"
 printf '\n'
 
 # ── Row 2: usage ─────────────────────────────────────────────────────────────
-# Tick where auto-compact triggers (~80% by default, approximate)
-compact_at=${CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:-80}
-case "$compact_at" in ''|*[!0-9]*|0) compact_at=80 ;; esac
-printf '%sctx%s %s %s%s%d%%%s' "$C_LABEL" "$RST" "$(bar "$ctx_pct" 10 $(( compact_at * 10 / 100 )))" "$BOLD" "$(level_color "$ctx_pct")" "$ctx_pct" "$RST"
-printf '%s%ssession%s %s%s%s %s↑%s ↓%s%s' "$SEP" "$C_LABEL" "$RST" "${BOLD}${C_TEXT}" "$(fmt_tokens "$((total_input + total_output))")" "$RST" \
+# used_percentage is already relative to the auto-compact window, so the bar needs no compact marker
+printf '%sctx%s %s %s%s%d%%%s' "$C_LABEL" "$RST" "$(bar "$ctx_pct" 10)" "$BOLD" "$(level_color "$ctx_pct")" "$ctx_pct" "$RST"
+# Tokens in the context now (from the most recent API response), not session totals
+printf '%s%sctx%s %s%s%s %s↑%s ↓%s%s' "$SEP" "$C_LABEL" "$RST" "${BOLD}${C_TEXT}" "$(fmt_tokens "$((total_input + total_output))")" "$RST" \
   "$C_LABEL" "$(fmt_tokens "$total_input")" "$(fmt_tokens "$total_output")" "$RST"
-printf '%s%stoday%s %s%s%s' "$SEP" "$C_LABEL" "$RST" "${BOLD}${C_TODAY}" "$(fmt_tokens "$all_tokens")" "$RST"
+printf '%s%stoday%s %s%s%s' "$SEP" "$C_LABEL" "$RST" "$C_TODAY_NOW" "$(fmt_tokens "$all_tokens")" "$RST"
 printf '%s%s  %s' "$SEP" "$(usage_segment 5h "$five_h")" "$(usage_segment 7d "$seven_d")"
 printf '\n'
